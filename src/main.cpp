@@ -418,6 +418,37 @@ static void DoCapture()
     SetStatus(L"Captured \x201C" + note + L"\x201D", false);
 }
 
+enum class DigestStatus {
+    Valid,
+    Invalid,
+    Missing,
+    Unavailable
+};
+
+static DigestStatus CheckSaveDigest(const std::wstring& path)
+{
+    std::vector<uint8_t> data;
+    SaveFile sf;
+
+    if (!ReadWholeFile(path, data))
+        return DigestStatus::Unavailable;
+
+    if (ParseBuffer(data.data(), data.size(), sf) != ParseResult::Ok)
+        return DigestStatus::Unavailable;
+
+    if (!sf.digestPresent)
+        return DigestStatus::Missing;
+
+    const std::string original = sf.digest;
+
+    if (!RepairDigest(data, sf))
+        return DigestStatus::Unavailable;
+
+    return original == sf.digest
+        ? DigestStatus::Valid
+        : DigestStatus::Invalid;
+}
+
 static void DoActivate(int viewIdx)
 {
     if (viewIdx < 0 || viewIdx >= (int)g_view.size()) return;
@@ -437,9 +468,16 @@ static void DoActivate(int viewIdx)
     std::wstring msg = L"Load this save into the game?\n\n\x201C" + e.note + L"\x201D\n\n"
                        L"The current save is captured to your catalog first, so "
                        L"nothing is lost.";
-    if (e.edited)
-        msg += L"\n\nThis one was edited. Its checksum could not be regenerated, "
-               L"so the game may refuse it.";
+
+    const auto status = CheckSaveDigest(g_cat.blobPath(e.id));
+
+    if (status == DigestStatus::Valid)
+        msg += L"\n\nMD5 checksum verified.";
+    else if (status == DigestStatus::Invalid)
+        msg += L"\n\nWARNING: Invalid MD5 checksum. "
+              L"The game may reject this save.";
+    else
+        msg += L"\n\nWARNING: The MD5 checksum could not be verified.";
 
     const wchar_t* okLabel = L"Load";
     if (IsGameRunning()) {
@@ -696,6 +734,7 @@ struct PanelState {
     std::string   entryId;
     bool          loaded = false;
     bool          parseOk = false;
+    DigestStatus digestStatus = DigestStatus::Unavailable;
     SaveFile      sf;
     std::vector<EditableVar> vars;      // last-section scan (display only)
     std::vector<CostumeVar>  costumes;
@@ -752,6 +791,7 @@ struct PanelState {
         collIds.clear(); collSel.clear(); collOrig.clear();
         showCollectibles = showPositions = showRelations = false;
         rewind = origRewind = 0; rows.clear(); scroll = 0;
+        digestStatus = DigestStatus::Unavailable;
     }
 };
 
@@ -834,6 +874,7 @@ static void PanelLoad(const cat::Entry* e)
 
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     g_ps.parseOk = (ParseFile(g_cat.blobPath(e->id), g_ps.sf) == ParseResult::Ok);
+    g_ps.digestStatus = CheckSaveDigest(g_cat.blobPath(e->id));
     if (g_ps.parseOk) {
         CollectEditableVars(g_ps.sf, g_ps.vars, /*lastSectionOnly*/ true);
         g_ps.boolVals.resize(g_ps.vars.size(), false);
@@ -1050,8 +1091,32 @@ static void PanelBuildRows(const cat::Entry* e)
         add(RowKind::Detail, L"Size", b, g_th.dim, -1);
         add(RowKind::Detail, L"Digest", Widen(e->digest), g_th.faint, -1);
         add(RowKind::Detail, L"Blob", Widen(e->id.substr(0, 16)) + L"\x2026", g_th.faint, -1);
+
         if (e->edited)
-            add(RowKind::Detail, L"Edited", L"checksum not regenerated", g_th.editedBadge, -1);
+          add(RowKind::Detail, L"Edited", L"Yes", g_th.dim, -1);
+
+        switch (g_ps.digestStatus)
+        {
+          case DigestStatus::Valid:
+            add(RowKind::Detail, L"Checksum", L"Verified",
+              RGB(25, 150, 70), -1);
+            break;
+
+          case DigestStatus::Invalid:
+            add(RowKind::Detail, L"Checksum", L"Invalid",
+              RGB(210, 50, 50), -1);
+            break;
+
+          case DigestStatus::Missing:
+            add(RowKind::Detail, L"Checksum", L"Missing or malformed",
+              g_th.editedBadge, -1);
+            break;
+
+          default:
+            add(RowKind::Detail, L"Checksum", L"Verification unavailable",
+              g_th.dim, -1);
+            break;
+        }
     }
 }
 
@@ -1496,7 +1561,10 @@ static bool PanelBuildEdited(std::vector<uint8_t>& out, SaveFile& sfOut)
             }
         }
     }
-    return Rebuild(sfOut, out);
+    if (!Rebuild(sfOut, out))
+      return false;
+
+    return RepairDigest(out, sfOut);
 }
 
 // Inline rename. A modal prompt for a one-word note felt detached from the

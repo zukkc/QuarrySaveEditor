@@ -269,6 +269,8 @@ const char* const* AttributeStatesFor(const std::string& attribute);
 // 0x20000 block size the game uses. The digest is copied through unchanged -
 // it cannot be recomputed, so the result is flagged as unverified upstream.
 bool Rebuild(const SaveFile& sf, std::vector<uint8_t>& out);
+// Regenerate the trailing MD5 digest after rebuilding.
+bool RepairDigest(std::vector<uint8_t>& data, SaveFile& sf);
 
 // Flip one character of the stored digest, leaving every other byte identical.
 // If the game still loads the result, the digest is provably not validated and

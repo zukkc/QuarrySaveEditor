@@ -11,6 +11,7 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include <wincrypt.h>
 #else
 #  include <cstdlib>
 #endif
@@ -781,6 +782,80 @@ bool Rebuild(const SaveFile& sf, std::vector<uint8_t>& out)
 
     out.insert(out.end(), sf.trailer.begin(), sf.trailer.end());
     return true;
+}
+
+bool RepairDigest(std::vector<uint8_t>& data, SaveFile& sf)
+{
+#ifdef _WIN32
+    if (!sf.digestPresent || sf.trailer.size() < 32 ||
+        data.size() < 36 ||
+        !IsHex32(data.data() + data.size() - 32))
+        return false;
+
+    // TheQuarry-Save-Auth algorithm.
+    // https://github.com/zukkc/TheQuarry-Save-Auth
+
+    std::vector<uint8_t> transformed;
+    transformed.reserve(data.size() - 32);
+
+    for (size_t i = 0; i < data.size() - 32; ++i)
+    {
+        const uint8_t b = data[i];
+
+        if (b != 0)
+            transformed.push_back(b < 128 ? b : 0x3F);
+    }
+
+    if (transformed.size() > MAXDWORD)
+        return false;
+
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+
+    if (!CryptAcquireContextW(
+            &provider, nullptr, nullptr,
+            PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+        return false;
+
+    BYTE digest[16];
+    DWORD size = sizeof(digest);
+
+    const bool ok =
+        CryptCreateHash(provider, CALG_MD5, 0, 0, &hash) &&
+        (transformed.empty() ||
+         CryptHashData(hash, transformed.data(),
+                       static_cast<DWORD>(transformed.size()), 0)) &&
+        CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) &&
+        size == sizeof(digest);
+
+    if (hash)
+        CryptDestroyHash(hash);
+
+    CryptReleaseContext(provider, 0);
+
+    if (!ok)
+        return false;
+
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(32);
+
+    for (uint8_t b : digest)
+    {
+        result += hex[b >> 4];
+        result += hex[b & 0x0F];
+    }
+
+    std::copy(result.begin(), result.end(), data.end() - 32);
+    std::copy(result.begin(), result.end(), sf.trailer.end() - 32);
+
+    sf.digest = result;
+    sf.fileSize = data.size();
+
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool CorruptDigest(SaveFile& sf)
